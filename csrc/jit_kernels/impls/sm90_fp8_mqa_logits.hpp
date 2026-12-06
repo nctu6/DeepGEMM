@@ -100,10 +100,20 @@ static void sm90_paged_mqa_logits_metadata(const torch::Tensor& context_lens,
                                            const bool& is_varlen, const int* indices_ptr) {
     constexpr int split_kv = 256;
     constexpr int num_threads = 32;
-    const int aligned_batch_size = align(batch_size, 32);
+    // NOTES: the batch bound is a template argument, so round it up to a power of two (at least 32): the
+    // kernel guards every row against the runtime `batch_size`, and callers whose batch varies per call
+    // (prefill, eager decode) would otherwise JIT a new kernel for every multiple of 32
+    // (SM120's 99 KiB of shared memory caps the varlen power of two near 8192 rows; a batch whose power of two
+    // does not fit takes a multiple of 256 instead)
+    const auto smem_ints = [&](const int& aligned) { return is_varlen ? 3 * aligned + 1 : aligned; };
+    int aligned_batch_size = 32;
+    while (aligned_batch_size < batch_size)
+        aligned_batch_size *= 2;
+    if (smem_ints(aligned_batch_size) * static_cast<int>(sizeof(int)) > jit->device.get_num_smem_bytes())
+        aligned_batch_size = align(batch_size, 256);
     DG_HOST_ASSERT(split_kv % block_kv == 0);
 
-    const int num_smem_ints = is_varlen ? 3 * aligned_batch_size + 1 : aligned_batch_size;
+    const int num_smem_ints = smem_ints(aligned_batch_size);
     const int smem_size = num_smem_ints * static_cast<int>(sizeof(int));
     // NOTES: also used by SM120, so check against the device limit
     DG_HOST_ASSERT(smem_size <= jit->device.get_num_smem_bytes());
