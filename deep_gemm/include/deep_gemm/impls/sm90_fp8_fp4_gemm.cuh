@@ -174,7 +174,10 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
                 continue;
 
             float final_accum[kNumAccum] = {0};
-            float accum[kNumAccum];
+            // Two accumulator sets let the next K=32 `wgmma` run while the previous one is promoted; the widest tile
+            // keeps one set to stay inside the register file
+            constexpr uint32_t kAccumSets = BLOCK_M <= 96 ? 2 : 1;
+            float accum[kAccumSets][kNumAccum];
 
             // `kSteps` K=32 steps of one K block of the stage
             auto process_block = [&](auto steps_c, const uint32_t& stage) {
@@ -195,56 +198,76 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
                 }
                 const uint32_t sf0 = ptx::ld_shared(smem_sf[stage] + row0);
                 const uint32_t sf1 = ptx::ld_shared(smem_sf[stage] + row0 + 8);
-
-                uint32_t a_cur[4], a_nxt[4];
-                widen(w0[0], a_cur[0], a_cur[2]);
-                widen(w1[0], a_cur[1], a_cur[3]);
                 const auto b_desc_stage = b_desc_lo + stage * (SMEM_ACT_SIZE_PER_STAGE / 16);
 
-                #pragma unroll
-                for (uint32_t j = 0; j < kSteps; ++ j) {
-                    #pragma unroll
-                    for (uint32_t i = 0; i < 4; ++ i)
-                        asm volatile("" : "+r"(a_cur[i]) :: "memory");
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumAccum; ++ i)
-                        ptx::warpgroup_fence_operand(accum[i]);
-                    ptx::warpgroup_arrive();
-                    b_desc.reg32_[0] = b_desc_stage + j * (32 / 16);
-                    WGMMA::wgmma(a_cur, b_desc, accum, false);
-                    ptx::warpgroup_commit_batch();
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumAccum; ++ i)
-                        ptx::warpgroup_fence_operand(accum[i]);
-
-                    // Widen the next step while the tensor cores work
-                    if (j + 1 < kSteps) {
-                        widen(w0[(j + 1) % kSteps], a_nxt[0], a_nxt[2]);
-                        widen(w1[(j + 1) % kSteps], a_nxt[1], a_nxt[3]);
-                    }
-                    ptx::warpgroup_wait<0>();
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumAccum; ++ i)
-                        ptx::warpgroup_fence_operand(accum[i]);
-                    #pragma unroll
-                    for (uint32_t i = 0; i < 4; ++ i)
-                        asm volatile("" : "+r"(a_cur[i]) :: "memory");
-
-                    // Promote with the exact row scales (2^e, the byte is the biased exponent)
+                // Promote step `j` with the exact row scales (2^e, the byte is the biased exponent)
+                auto promote = [&](const uint32_t& j, float* acc) {
                     const float s0 = __uint_as_float(((sf0 >> (8 * j)) & 0xffu) << 23);
                     const float s1 = __uint_as_float(((sf1 >> (8 * j)) & 0xffu) << 23);
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAccum / 4; ++ i) {
-                        final_accum[i * 4 + 0] += s0 * accum[i * 4 + 0];
-                        final_accum[i * 4 + 1] += s0 * accum[i * 4 + 1];
-                        final_accum[i * 4 + 2] += s1 * accum[i * 4 + 2];
-                        final_accum[i * 4 + 3] += s1 * accum[i * 4 + 3];
+                        final_accum[i * 4 + 0] += s0 * acc[i * 4 + 0];
+                        final_accum[i * 4 + 1] += s0 * acc[i * 4 + 1];
+                        final_accum[i * 4 + 2] += s1 * acc[i * 4 + 2];
+                        final_accum[i * 4 + 3] += s1 * acc[i * 4 + 3];
                     }
-                    if (j + 1 < kSteps) {
+                };
+
+                uint32_t a_reg[kSteps][4];
+                #pragma unroll
+                for (uint32_t j = 0; j < kSteps; ++ j) {
+                    float* acc = accum[j % kAccumSets];
+                    widen(w0[j], a_reg[j][0], a_reg[j][2]);
+                    widen(w1[j], a_reg[j][1], a_reg[j][3]);
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 4; ++ i)
+                        asm volatile("" : "+r"(a_reg[j][i]) :: "memory");
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumAccum; ++ i)
+                        ptx::warpgroup_fence_operand(acc[i]);
+                    ptx::warpgroup_arrive();
+                    b_desc.reg32_[0] = b_desc_stage + j * (32 / 16);
+                    WGMMA::wgmma(a_reg[j], b_desc, acc, false);
+                    ptx::warpgroup_commit_batch();
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumAccum; ++ i)
+                        ptx::warpgroup_fence_operand(acc[i]);
+
+                    if constexpr (kAccumSets == 2) {
+                        // Step j-1 finished once at most this one is in flight
+                        if (j >= 1) {
+                            ptx::warpgroup_wait<1>();
+                            // Keep the registers `wgmma` reads alive until it has finished
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 4; ++ i)
+                                asm volatile("" : "+r"(a_reg[j - 1][i]) :: "memory");
+                            float* prev = accum[(j - 1) % kAccumSets];
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kNumAccum; ++ i)
+                                ptx::warpgroup_fence_operand(prev[i]);
+                            promote(j - 1, prev);
+                        }
+                    } else {
+                        ptx::warpgroup_wait<0>();
                         #pragma unroll
                         for (uint32_t i = 0; i < 4; ++ i)
-                            a_cur[i] = a_nxt[i];
+                            asm volatile("" : "+r"(a_reg[j][i]) :: "memory");
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kNumAccum; ++ i)
+                            ptx::warpgroup_fence_operand(acc[i]);
+                        promote(j, acc);
                     }
+                }
+                if constexpr (kAccumSets == 2) {
+                    ptx::warpgroup_wait<0>();
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 4; ++ i)
+                        asm volatile("" : "+r"(a_reg[kSteps - 1][i]) :: "memory");
+                    float* last = accum[(kSteps - 1) % kAccumSets];
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumAccum; ++ i)
+                        ptx::warpgroup_fence_operand(last[i]);
+                    promote(kSteps - 1, last);
                 }
                 // All reads of this stage are done
                 if (lane_idx == 0)
