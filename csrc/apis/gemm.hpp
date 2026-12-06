@@ -6,6 +6,7 @@
 #include "../jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp"
 #include "../jit_kernels/impls/sm90_bf16_gemm.hpp"
 #include "../jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp"
+#include "../jit_kernels/impls/sm90_fp8_fp4_gemm.hpp"
 #include "../jit_kernels/impls/sm100_bf16_gemm.hpp"
 #include "../jit_kernels/impls/sm120_fp8_gemm_1d2d.hpp"
 #include "../jit_kernels/impls/sm120_fp8_fp4_gemm_1d1d.hpp"
@@ -963,6 +964,13 @@ static void register_apis(pybind11::module_& m) {
           py::arg("ensure_zero_padding") = true,
           py::arg("expected_m_for_psum_layout") = std::nullopt,
           py::arg("epilogue") = nullptr);
+    // SM90: FP8 activations (fp32 scale per token) x packed FP4 weights (see `sm90_pack_fp4_weights`)
+    m.def("sm90_m_grouped_fp8_fp4_gemm_contiguous", &sm90_m_grouped_fp8_fp4_gemm_contiguous,
+          py::arg("a"), py::arg("sfa"), py::arg("w"), py::arg("w_sf"), py::arg("d"), py::arg("grouped_layout"),
+          py::arg("num_groups"), py::arg("n"), py::arg("k"), py::arg("block_m"));
+    m.def("sm90_m_grouped_fp8_fp4_gemm_masked", &sm90_m_grouped_fp8_fp4_gemm_masked,
+          py::arg("a"), py::arg("sfa"), py::arg("w"), py::arg("w_sf"), py::arg("d"), py::arg("masked_m"),
+          py::arg("n"), py::arg("k"), py::arg("block_m"));
     m.def("m_grouped_fp8_fp4_gemm_nn_contiguous", &m_grouped_fp8_fp4_gemm_nn_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
           py::arg("recipe") = std::nullopt,

@@ -44,6 +44,8 @@ from ._C import (
     m_grouped_fp8_fp4_gemm_nt_contiguous,
     m_grouped_fp8_fp4_gemm_nn_contiguous,
     m_grouped_fp8_fp4_gemm_nt_masked,
+    sm90_m_grouped_fp8_fp4_gemm_contiguous,
+    sm90_m_grouped_fp8_fp4_gemm_masked,
     # FP8/FP4 GEMMs (alias)
     fp4_gemm_nt,
     fp8_gemm_nt, fp8_gemm_nn,
@@ -120,6 +122,11 @@ from .locality_domain import (
     destroy_localizer,
 )
 
+from .sm90_fp4 import (
+    sm90_pack_fp4_weights,
+    sm90_dequantize_fp4_weights,
+    sm90_per_token_cast_to_fp8,
+)
 # Some utils
 from . import testing
 from . import utils

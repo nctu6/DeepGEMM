@@ -85,6 +85,10 @@ During the inference decoding phase, when CUDA graph is enabled and the CPU is u
 
 Use `m_grouped_fp8_gemm_nt_masked` for this purpose and consult the relevant documentation. An example usage is to use the output of low-latency kernels from [DeepEP](https://github.com/deepseek-ai/DeepEP) as input.
 
+#### SM90 FP8 x FP4 grouped GEMMs (Hopper)
+
+`sm90_m_grouped_fp8_fp4_gemm_contiguous` and `sm90_m_grouped_fp8_fp4_gemm_masked` multiply E4M3 activations (one FP32 scale per token, `sm90_per_token_cast_to_fp8`) by MXFP4 expert weights (E2M1, 1x32 UE8M0 scales) that stay packed in global memory. Hopper has no FP4 tensor core, so the kernel widens FP4 to E4M3 in registers and runs FP8 WGMMA with the weights as the `A` operand; the weight scale is applied exactly after every K=32 step. Checkpoint tensors go through `sm90_pack_fp4_weights` once (`sm90_dequantize_fp4_weights` is the reference). `N` must be a multiple of 128 and `K` of 64; `block_m` (8 to 256, multiple of 8) is a compile-time tile, all shapes are runtime arguments. Tests: `tests/test_sm90_fp8_fp4.py`; benchmark: `tests/bench_sm90_fp8_fp4.py`.
+
 #### V3.2 MQA kernels for the indexer
 
 The kernel family has two versions, non-paged (for prefilling) and paged (for decoding).
