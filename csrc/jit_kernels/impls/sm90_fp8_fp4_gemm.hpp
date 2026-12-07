@@ -15,7 +15,7 @@ namespace deep_gemm {
 class SM90FP8FP4GemmRuntime final {
 public:
     struct Args {
-        int num_groups, block_m, num_stages, num_sms;
+        int num_groups, block_m, num_stages, num_sms, num_ctas_per_sm;
         GemmType gemm_type;
         int m, n, k;
         deep_jit::cuda::LaunchOptions options;
@@ -33,11 +33,11 @@ using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm90_fp8_fp4_gemm_impl<
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}
     >);
 }};
 )",
-        args.num_groups, args.block_m, args.num_stages, args.num_sms, to_string(args.gemm_type)));
+        args.num_groups, args.block_m, args.num_stages, args.num_sms, to_string(args.gemm_type), args.num_ctas_per_sm));
 
         jit->launch(kernel, args.options,
                     args.w, args.w_sf, args.sfa, args.grouped_layout, args.d,
@@ -50,11 +50,19 @@ static constexpr int kSM90FP4SmemCapacity = 232448;
 static constexpr int kSM90FP4BlockN = 128;
 static constexpr int kSM90FP4BlockK = 128;
 
-static int get_sm90_fp8_fp4_num_stages(const int& block_m) {
+// Tiles of up to 32 tokens leave the math warps short of independent work (two warps per scheduler): two CTAs per SM
+// double them, which is 15-20 % faster for the V4.1 MoE shapes on H200 at 1-64 tokens per expert. Wider tiles need
+// the register file of one CTA (two CTAs cap the kernel at 112 registers per thread)
+static int get_sm90_fp8_fp4_num_ctas_per_sm(const int& block_m) {
+    return block_m <= 32 ? 2 : 1;
+}
+static int get_sm90_fp8_fp4_num_stages(const int& block_m, const int& num_ctas_per_sm) {
     const int smem_d = align(block_m * (kSM90FP4BlockN + 8) * 2, 1024);
     const int smem_per_stage = block_m * kSM90FP4BlockK + kSM90FP4BlockN * kSM90FP4BlockK / 2 + kSM90FP4BlockN * 4;
     const int smem_barriers = 1024;
-    return std::min((kSM90FP4SmemCapacity - smem_d - smem_barriers) / smem_per_stage, 8);
+    // Each CTA keeps 1 KB of the SM's shared memory for the system
+    const int capacity = (kSM90FP4SmemCapacity + 1024) / num_ctas_per_sm - 1024;
+    return std::min((capacity - smem_d - smem_barriers) / smem_per_stage, 8);
 }
 
 static int get_sm90_fp8_fp4_smem_size(const int& block_m, const int& num_stages) {
@@ -100,20 +108,21 @@ static void sm90_m_grouped_fp8_fp4_gemm_contiguous(const torch::Tensor& a, const
     if (m == 0)
         return;
 
-    const int num_stages = get_sm90_fp8_fp4_num_stages(block_m);
+    const int num_ctas_per_sm = get_sm90_fp8_fp4_num_ctas_per_sm(block_m);
+    const int num_stages = get_sm90_fp8_fp4_num_stages(block_m, num_ctas_per_sm);
     DG_HOST_ASSERT(num_stages >= 2);
-    const int num_sms = runtime->get_num_sms();
+    const int num_sms = runtime->get_num_sms() * num_ctas_per_sm;
     const auto tensor_map_a = make_tma_a_desc(cute::UMMA::Major::K, a, m, k, block_m, kSM90FP4BlockK,
                                               static_cast<int>(a.stride(0)), 1, kSM90FP4BlockK);
     SM90FP8FP4GemmRuntime::compile_and_launch("sm90_m_grouped_fp8_fp4_gemm_contiguous", {
         // The group count is only read by the masked scheduler; keep it out of the contiguous kernel's compile key
-        .num_groups = 0, .block_m = block_m, .num_stages = num_stages, .num_sms = num_sms,
+        .num_groups = 0, .block_m = block_m, .num_stages = num_stages, .num_sms = num_sms, .num_ctas_per_sm = num_ctas_per_sm,
         .gemm_type = GemmType::MGroupedContiguous,
         .m = m, .n = n, .k = k,
         .options = {
             .num_smem_bytes = get_sm90_fp8_fp4_smem_size(block_m, num_stages),
             .grid_dim = dim3(num_sms, 1, 1),
-            .block_dim = dim3(128 + 256, 1, 1),
+            .block_dim = dim3(256 + (num_ctas_per_sm == 1 ? 128 : 32), 1, 1),
             .cluster_dim = dim3(1, 1, 1),
         },
         .w = w.data_ptr(), .w_sf = w_sf.data_ptr(), .sfa = sfa.data_ptr(),
@@ -136,19 +145,20 @@ static void sm90_m_grouped_fp8_fp4_gemm_masked(const torch::Tensor& a, const tor
     DG_HOST_ASSERT(masked_m.scalar_type() == torch::kInt and masked_m.is_contiguous() and masked_m.numel() == num_groups);
     DG_HOST_ASSERT(m % block_m == 0 and m > 0);
 
-    const int num_stages = get_sm90_fp8_fp4_num_stages(block_m);
+    const int num_ctas_per_sm = get_sm90_fp8_fp4_num_ctas_per_sm(block_m);
+    const int num_stages = get_sm90_fp8_fp4_num_stages(block_m, num_ctas_per_sm);
     DG_HOST_ASSERT(num_stages >= 2);
-    const int num_sms = runtime->get_num_sms();
+    const int num_sms = runtime->get_num_sms() * num_ctas_per_sm;
     const auto tensor_map_a = make_tma_a_desc(cute::UMMA::Major::K, a, m, k, block_m, kSM90FP4BlockK,
                                               static_cast<int>(a.stride(1)), num_groups, kSM90FP4BlockK);
     SM90FP8FP4GemmRuntime::compile_and_launch("sm90_m_grouped_fp8_fp4_gemm_masked", {
-        .num_groups = num_groups, .block_m = block_m, .num_stages = num_stages, .num_sms = num_sms,
+        .num_groups = num_groups, .block_m = block_m, .num_stages = num_stages, .num_sms = num_sms, .num_ctas_per_sm = num_ctas_per_sm,
         .gemm_type = GemmType::MGroupedMasked,
         .m = m, .n = n, .k = k,
         .options = {
             .num_smem_bytes = get_sm90_fp8_fp4_smem_size(block_m, num_stages),
             .grid_dim = dim3(num_sms, 1, 1),
-            .block_dim = dim3(128 + 256, 1, 1),
+            .block_dim = dim3(256 + (num_ctas_per_sm == 1 ? 128 : 32), 1, 1),
             .cluster_dim = dim3(1, 1, 1),
         },
         .w = w.data_ptr(), .w_sf = w_sf.data_ptr(), .sfa = sfa.data_ptr(),

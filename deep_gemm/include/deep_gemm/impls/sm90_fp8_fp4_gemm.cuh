@@ -45,8 +45,9 @@ template <uint32_t kNumGroups,
           uint32_t BLOCK_M,
           uint32_t kNumStages,
           uint32_t kNumSMs,
-          GemmType kGemmType>
-CUTLASS_GLOBAL __launch_bounds__(128 + 256, 1) void
+          GemmType kGemmType,
+          uint32_t kNumCTAsPerSM>
+CUTLASS_GLOBAL __launch_bounds__(256 + (kNumCTAsPerSM == 1 ? 128 : 32), kNumCTAsPerSM) void
 sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const float* sfa,
                        int* grouped_layout, __nv_bfloat16* d,
                        uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
@@ -54,7 +55,10 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or defined(__CLION_IDE__)
     static constexpr uint32_t BLOCK_N = 128;
     static constexpr uint32_t BLOCK_K = 128;
-    static constexpr uint32_t kNumTMAThreads = 128;
+    // One CTA per SM: a whole producer warp group that gives its registers to the math warp groups. Two CTAs per SM
+    // (small tiles): one producer warp and no register reconfiguration, so the SM holds twice the math warps
+    static constexpr uint32_t kNumTMAThreads = kNumCTAsPerSM == 1 ? 128 : 32;
+    DG_STATIC_ASSERT(kNumCTAsPerSM == 1 or kNumCTAsPerSM == 2, "One or two CTAs per SM");
     static constexpr uint32_t kNumMathThreads = 256;
     static constexpr uint32_t kSwizzleAMode = 128;
     DG_STATIC_ASSERT(kGemmType == GemmType::MGroupedContiguous or kGemmType == GemmType::MGroupedMasked, "Invalid GEMM type");
@@ -100,7 +104,7 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
     auto full_barriers  = utils::PatternVisitor([&](const uint32_t& i) { return barrier_start_ptr + i; });
     auto empty_barriers = utils::PatternVisitor([&](const uint32_t& i) { return barrier_start_ptr + kNumStages + i; });
 
-    if (warp_idx == kNumMathThreads / 32 + 1 and cute::elect_one_sync()) {
+    if (warp_idx == kNumMathThreads / 32 + (kNumCTAsPerSM == 1 ? 1 : 0) and cute::elect_one_sync()) {
         #pragma unroll
         for (uint32_t i = 0; i < kNumStages; ++ i) {
             full_barriers[i]->init(1);
@@ -127,8 +131,9 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
 
     if (warp_idx >= kNumMathThreads / 32) {
         // TMA warp group
-        cutlass::arch::warpgroup_reg_dealloc<kNumTMARegisters>();
-        if (warp_idx == kNumMathThreads / 32 + 2 and cute::elect_one_sync()) {
+        if constexpr (kNumCTAsPerSM == 1)
+            cutlass::arch::warpgroup_reg_dealloc<kNumTMARegisters>();
+        if (warp_idx == kNumMathThreads / 32 + (kNumCTAsPerSM == 1 ? 2 : 0) and cute::elect_one_sync()) {
             while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
                 // Blocks of padding rows (contiguous layout) or past `masked_m` read nothing
                 if (not scheduler.is_computation_valid(m_block_idx, 0))
@@ -154,7 +159,8 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
         }
     } else {
         // Two math warp groups, each owning 64 weight rows of the 128-row block
-        cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
+        if constexpr (kNumCTAsPerSM == 1)
+            cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
 
         const auto math_wg_idx = __shfl_sync(0xffffffff, threadIdx.x / 128, 0);
         const uint32_t g = lane_idx / 4, q = lane_idx % 4;
