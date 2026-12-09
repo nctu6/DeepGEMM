@@ -54,7 +54,7 @@ static constexpr int kSM90FP4BlockK = 128;
 // double them, which is 15-20 % faster for the V4.1 MoE shapes on H200 at 1-64 tokens per expert. Wider tiles need
 // the register file of one CTA (two CTAs cap the kernel at 112 registers per thread)
 static int get_sm90_fp8_fp4_num_ctas_per_sm(const int& block_m) {
-    return block_m <= 32 ? 2 : 1;
+    return block_m <= 64 ? 2 : 1;
 }
 static int get_sm90_fp8_fp4_num_stages(const int& block_m, const int& num_ctas_per_sm) {
     const int smem_d = align(block_m * (kSM90FP4BlockN + 8) * 2, 1024);

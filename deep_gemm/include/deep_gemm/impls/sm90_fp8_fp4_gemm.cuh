@@ -182,7 +182,7 @@ sm90_fp8_fp4_gemm_impl(const uint8_t* w_packed, const uint8_t* w_scales, const f
             float final_accum[kNumAccum] = {0};
             // Two accumulator sets let the next K=32 `wgmma` run while the previous one is promoted; the widest tile
             // keeps one set to stay inside the register file
-            constexpr uint32_t kAccumSets = BLOCK_M <= 96 ? 2 : 1;
+            constexpr uint32_t kAccumSets = (BLOCK_M <= 32 or (BLOCK_M <= 96 and kNumCTAsPerSM == 1)) ? 2 : 1;
             float accum[kAccumSets][kNumAccum];
 
             // `kSteps` K=32 steps of one K block of the stage
