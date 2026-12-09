@@ -75,8 +75,29 @@ def test_masked(counts, max_m, n, k, block_m, seed=0):
         assert diff < 2e-5, f"masked {counts=} {n=} {k=} {block_m=} group {g} diff={diff:.3e}"
 
 
+def test_tiles_agree(n: int = 1152, k: int = 5120):
+    """Wide tiles (TMA epilogue) run the same arithmetic as small ones: identical bf16 outputs for every block_m."""
+    torch.manual_seed(2)
+    counts = [130, 7, 0, 64, 255]
+    w, w_scale = make_weights(len(counts), n, k)
+    w_tiles, sf_tiles = deep_gemm.sm90_pack_fp4_weights(w, w_scale)
+    outputs = []
+    for block_m in (8, 32, 64, 128):
+        x, layout, real = build_contiguous(counts, k, 128)  # one row layout for all, padded for the widest tile
+        if block_m == 8:
+            x_ref, layout_ref, real_ref = x, layout, real
+        a_q, sfa = deep_gemm.sm90_per_token_cast_to_fp8(x_ref)
+        d = torch.zeros(x_ref.shape[0], n, dtype=torch.bfloat16, device="cuda")
+        deep_gemm.sm90_m_grouped_fp8_fp4_gemm_contiguous(a_q, sfa, w_tiles, sf_tiles, d, layout_ref, len(counts), n, k, block_m)
+        outputs.append(d[real_ref])
+    for block_m, out in zip((32, 64, 128), outputs[1:]):
+        assert torch.equal(out, outputs[0]), f"block_m={block_m} differs from block_m=8"
+    print("tiles agree: ok")
+
+
 def main():
     assert get_arch_major() == 9, "SM90 only"
+    test_tiles_agree()
     shapes = [(1152, 5120), (5120, 576), (256, 128), (128, 192), (384, 64)]
     for n, k in shapes:
         for block_m in (8, 32, 64, 128):

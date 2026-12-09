@@ -16,12 +16,13 @@ class SM90FP8FP4GemmRuntime final {
 public:
     struct Args {
         int num_groups, block_m, num_stages, num_sms, num_ctas_per_sm;
+        bool wide_tile;
         GemmType gemm_type;
         int m, n, k;
         deep_jit::cuda::LaunchOptions options;
         const void *w, *w_sf, *sfa;
         void *grouped_layout, *d;
-        CUtensorMap tensor_map_a;
+        CUtensorMap tensor_map_a, tensor_map_d;
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
@@ -33,16 +34,17 @@ using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm90_fp8_fp4_gemm_impl<
-        {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )",
-        args.num_groups, args.block_m, args.num_stages, args.num_sms, to_string(args.gemm_type), args.num_ctas_per_sm));
+        args.num_groups, args.block_m, args.num_stages, args.num_sms, to_string(args.gemm_type), args.num_ctas_per_sm,
+        args.wide_tile ? "true" : "false"));
 
         jit->launch(kernel, args.options,
                     args.w, args.w_sf, args.sfa, args.grouped_layout, args.d,
                     static_cast<uint32_t>(args.m), static_cast<uint32_t>(args.n), static_cast<uint32_t>(args.k),
-                    args.tensor_map_a);
+                    args.tensor_map_a, args.tensor_map_d);
     }
 };
 
@@ -56,9 +58,24 @@ static constexpr int kSM90FP4BlockK = 128;
 static int get_sm90_fp8_fp4_num_ctas_per_sm(const int& block_m) {
     return block_m <= 64 ? 2 : 1;
 }
+// Tiles of 64 rows and more store their output with TMA and read the token scales from shared memory (see
+// `sm90_fp8_fp4_gemm.cuh`)
+static bool get_sm90_fp8_fp4_wide_tile(const int& block_m) {
+    return block_m % 64 == 0;
+}
+// Output staging: small tiles transpose through a padded `[block_m][128 + 8]` bf16 area, wide tiles stage two
+// `[block_m][64]` bf16 halves (TMA 128B swizzle)
+static int get_sm90_fp8_fp4_smem_d(const int& block_m) {
+    return get_sm90_fp8_fp4_wide_tile(block_m) ? block_m * kSM90FP4BlockN * 2 : align(block_m * (kSM90FP4BlockN + 8) * 2, 1024);
+}
+// Per stage: tokens, packed weights, weight scales and, for wide tiles, the token scales of the tile
+static int get_sm90_fp8_fp4_smem_per_stage(const int& block_m) {
+    return block_m * kSM90FP4BlockK + kSM90FP4BlockN * kSM90FP4BlockK / 2 + kSM90FP4BlockN * 4 +
+           (get_sm90_fp8_fp4_wide_tile(block_m) ? block_m * 4 : 0);
+}
 static int get_sm90_fp8_fp4_num_stages(const int& block_m, const int& num_ctas_per_sm) {
-    const int smem_d = align(block_m * (kSM90FP4BlockN + 8) * 2, 1024);
-    const int smem_per_stage = block_m * kSM90FP4BlockK + kSM90FP4BlockN * kSM90FP4BlockK / 2 + kSM90FP4BlockN * 4;
+    const int smem_d = get_sm90_fp8_fp4_smem_d(block_m);
+    const int smem_per_stage = get_sm90_fp8_fp4_smem_per_stage(block_m);
     const int smem_barriers = 1024;
     // Each CTA keeps 1 KB of the SM's shared memory for the system
     const int capacity = (kSM90FP4SmemCapacity + 1024) / num_ctas_per_sm - 1024;
@@ -66,9 +83,7 @@ static int get_sm90_fp8_fp4_num_stages(const int& block_m, const int& num_ctas_p
 }
 
 static int get_sm90_fp8_fp4_smem_size(const int& block_m, const int& num_stages) {
-    const int smem_d = align(block_m * (kSM90FP4BlockN + 8) * 2, 1024);
-    const int smem_per_stage = block_m * kSM90FP4BlockK + kSM90FP4BlockN * kSM90FP4BlockK / 2 + kSM90FP4BlockN * 4;
-    return smem_d + num_stages * smem_per_stage + num_stages * 2 * 8;
+    return get_sm90_fp8_fp4_smem_d(block_m) + num_stages * get_sm90_fp8_fp4_smem_per_stage(block_m) + num_stages * 2 * 8;
 }
 
 static void check_sm90_fp8_fp4_operands(const torch::Tensor& a, const torch::Tensor& sfa,
@@ -90,7 +105,7 @@ static void check_sm90_fp8_fp4_operands(const torch::Tensor& a, const torch::Ten
     DG_HOST_ASSERT(reinterpret_cast<std::uintptr_t>(w.data_ptr()) % 16 == 0 and
                    reinterpret_cast<std::uintptr_t>(w_sf.data_ptr()) % 16 == 0 and
                    reinterpret_cast<std::uintptr_t>(d.data_ptr()) % 16 == 0 and
-                   reinterpret_cast<std::uintptr_t>(sfa.data_ptr()) % 8 == 0);
+                   reinterpret_cast<std::uintptr_t>(sfa.data_ptr()) % 16 == 0);
 }
 
 // `a` is `[M, K]` (`M` a multiple of `block_m`), `sfa` is `[M]`, `d` is `[M, N]`; `grouped_layout[i]` is the group of row `i`
@@ -114,9 +129,12 @@ static void sm90_m_grouped_fp8_fp4_gemm_contiguous(const torch::Tensor& a, const
     const int num_sms = runtime->get_num_sms() * num_ctas_per_sm;
     const auto tensor_map_a = make_tma_a_desc(cute::UMMA::Major::K, a, m, k, block_m, kSM90FP4BlockK,
                                               static_cast<int>(a.stride(0)), 1, kSM90FP4BlockK);
+    // Wide tiles store each math warp group's 64 output columns with one TMA store (128B swizzle)
+    const auto tensor_map_d = make_tma_cd_desc(d, m, n, block_m, kSM90FP4BlockN / 2, n, 1, 128);
     SM90FP8FP4GemmRuntime::compile_and_launch("sm90_m_grouped_fp8_fp4_gemm_contiguous", {
         // The group count is only read by the masked scheduler; keep it out of the contiguous kernel's compile key
         .num_groups = 0, .block_m = block_m, .num_stages = num_stages, .num_sms = num_sms, .num_ctas_per_sm = num_ctas_per_sm,
+        .wide_tile = get_sm90_fp8_fp4_wide_tile(block_m),
         .gemm_type = GemmType::MGroupedContiguous,
         .m = m, .n = n, .k = k,
         .options = {
@@ -127,7 +145,7 @@ static void sm90_m_grouped_fp8_fp4_gemm_contiguous(const torch::Tensor& a, const
         },
         .w = w.data_ptr(), .w_sf = w_sf.data_ptr(), .sfa = sfa.data_ptr(),
         .grouped_layout = grouped_layout.data_ptr(), .d = d.data_ptr(),
-        .tensor_map_a = tensor_map_a,
+        .tensor_map_a = tensor_map_a, .tensor_map_d = tensor_map_d,
     });
 }
 
@@ -151,8 +169,10 @@ static void sm90_m_grouped_fp8_fp4_gemm_masked(const torch::Tensor& a, const tor
     const int num_sms = runtime->get_num_sms() * num_ctas_per_sm;
     const auto tensor_map_a = make_tma_a_desc(cute::UMMA::Major::K, a, m, k, block_m, kSM90FP4BlockK,
                                               static_cast<int>(a.stride(1)), num_groups, kSM90FP4BlockK);
+    const auto tensor_map_d = make_tma_cd_desc(d, m, n, block_m, kSM90FP4BlockN / 2, n, num_groups, 128);
     SM90FP8FP4GemmRuntime::compile_and_launch("sm90_m_grouped_fp8_fp4_gemm_masked", {
         .num_groups = num_groups, .block_m = block_m, .num_stages = num_stages, .num_sms = num_sms, .num_ctas_per_sm = num_ctas_per_sm,
+        .wide_tile = get_sm90_fp8_fp4_wide_tile(block_m),
         .gemm_type = GemmType::MGroupedMasked,
         .m = m, .n = n, .k = k,
         .options = {
@@ -163,7 +183,7 @@ static void sm90_m_grouped_fp8_fp4_gemm_masked(const torch::Tensor& a, const tor
         },
         .w = w.data_ptr(), .w_sf = w_sf.data_ptr(), .sfa = sfa.data_ptr(),
         .grouped_layout = masked_m.data_ptr(), .d = d.data_ptr(),
-        .tensor_map_a = tensor_map_a,
+        .tensor_map_a = tensor_map_a, .tensor_map_d = tensor_map_d,
     });
 }
 
