@@ -10,6 +10,7 @@
 #include "../jit_kernels/impls/sm100_sparse_mqa_logits.hpp"
 #include "../jit_kernels/impls/sm120_sparse_mqa_logits.hpp"
 #include "../jit_kernels/impls/sm90_fp8_mqa_logits.hpp"
+#include "../jit_kernels/impls/sm90_sparse_mla_decode.hpp"
 #include "../jit_kernels/impls/sm120_fp8_mqa_logits.hpp"
 
 #include "layout.hpp"
@@ -531,6 +532,15 @@ static void register_apis(pybind11::module_& m) {
     m.def("fp8_fp4_paged_sparse_mqa_logits", &fp8_fp4_paged_sparse_mqa_logits,
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("metadata"),
           py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"));
+    // SM90 sparse MLA decode for 16 query heads over V4 packed cache rows
+    m.def("sm90_sparse_mla_decode_h16", &sm90_sparse_mla_decode_h16,
+          py::arg("q"), py::arg("out"),
+          py::arg("swa_cache"), py::arg("swa_slots"), py::arg("swa_lens"),
+          py::arg("global_cache") = std::nullopt, py::arg("global_slots") = std::nullopt,
+          py::arg("global_lens") = std::nullopt, py::arg("sink") = std::nullopt,
+          py::arg("softmax_scale") = 0.044194173824159216f,
+          py::arg("part_o") = std::nullopt, py::arg("part_ml") = std::nullopt,
+          py::arg("num_splits") = 1);
 }
 
 } // namespace deep_gemm::attention

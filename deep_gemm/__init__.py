@@ -77,6 +77,7 @@ from ._C import (
     get_paged_sparse_mqa_logits_metadata,
     fp8_fp4_sparse_mqa_logits,
     fp8_fp4_paged_sparse_mqa_logits,
+    sm90_sparse_mla_decode_h16,
     # Hyperconnection kernels
     mega_mhc,
     tf32_hc_prenorm_gemm,
