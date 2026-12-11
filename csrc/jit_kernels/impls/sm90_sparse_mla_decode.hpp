@@ -33,7 +33,9 @@ struct SparseMlaDecodeParams {
 };
 static_assert(sizeof(SparseMlaDecodeParams) == 144, "keep in sync with sparse_mla::Params");
 // `sparse_mla::kSmemBytes`
-constexpr int kSparseMlaDecodeSmemBytes = 2 * (64 * 592 + 64 * 8) + 4 * 16 * 72 * 4 + 16 + 16 * 4 + 16;
+constexpr int kSparseMlaDecodeSmemBytes = 2 * (64 * 592 + 64 * 8) + 2 * 16 * 72 * 4 + 16 * 512 * 2 + 16 + 16 * 4 + 32;
+// `sparse_mla::kThreads`: four compute warps and one gather warp
+constexpr int kSparseMlaDecodeThreads = 160;
 constexpr int kSparseMlaHeads = 16;
 constexpr int kSparseMlaDim = 512;
 constexpr int kSparseMlaRowBytes = 584;
@@ -123,7 +125,7 @@ static void __instantiate_kernel() {{
     jit->launch(kernel, {
         .num_smem_bytes = kSparseMlaDecodeSmemBytes,
         .grid_dim = dim3(static_cast<unsigned>(rows), static_cast<unsigned>(num_splits), 1),
-        .block_dim = dim3(128, 1, 1),
+        .block_dim = dim3(kSparseMlaDecodeThreads, 1, 1),
     }, params);
     if (num_splits > 1) {
         const auto combine = jit->compile("sm90_sparse_mla_combine", std::format(R"(

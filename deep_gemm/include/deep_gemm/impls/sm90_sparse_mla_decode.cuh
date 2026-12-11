@@ -13,16 +13,21 @@
 // (7 UE8M0 exponents for the 64-wide groups of the E4M3 values, one pad byte).
 // K and V are the same 512 dequantized values of a row (MQA).
 //
-// One CTA of four warps takes one query row and a range of 64-token tiles of
-// its [SWA | global] selection. Each live row is one 576-byte bulk copy into a
-// two-stage shared ring (mbarrier per stage); the 8 scale bytes use cp.async.
-// Warp w owns dims [128 w, 128 w + 128) of O and of the QK contraction; the four
-// partial scores of a tile are summed through shared memory in a fixed order, so
-// all warps see identical scores. The E4M3 dims are exact in FP16, so they run
+// One CTA takes one query row and a range of 64-token tiles of its [SWA | global]
+// selection. Warp 4 (the producer) gathers the tiles into a two-stage shared
+// ring: each live row is one 576-byte bulk copy, the 8 scale bytes use cp.async,
+// and per stage a `full` mbarrier (expect_tx + cp.async arrivals) and an `empty`
+// mbarrier (one arrival per compute warp) hand the stage back and forth; the
+// slot indices are read one tile ahead. Warps 0..3 compute. For Q K^T warp w
+// takes tokens [16 w, 16 w + 16) over all 512 dims (Q sits in shared memory in
+// MMA fragment order) and writes its scores to a double-buffered score tile;
+// after one 128-thread named barrier every warp reads all 64 scores, so all
+// warps see identical scores. For P V warp w owns dims [128 w, 128 w + 128) of O.
+// The E4M3 dims are exact in FP16, so they run
 // through FP16 MMAs on the raw codes (`cvt.rn.f16x2.e4m3x2`) and the per-(token,
 // 64-dim group) scale 2^(ue8m0 - 127) is applied to the FP32 scores (Q K) and
 // to the FP32 probabilities before their FP16 conversion (P V); the BF16 RoPE
-// dims (warp 3, second segment) use BF16 MMAs. Queries must lie in the FP16
+// dims use BF16 MMAs. Queries must lie in the FP16
 // range. The kernel writes the final BF16 output (one split) or FP32 partials
 // with their (max, sum) pairs; `sm90_sparse_mla_combine_impl` merges the splits.
 #include <cuda_bf16.h>
@@ -41,12 +46,21 @@ constexpr int kScaleRowBytes = 8;
 // and most of the K reads conflict free.
 constexpr int kSmemRow = 592;
 constexpr int kStageBytes = kTile * kSmemRow + kTile * kScaleRowBytes;
+// Scores of a tile, [16 heads][kPartStride] FP32 (each warp writes its 16 tokens).
 constexpr int kPartStride = 72;
-constexpr int kPartBytes = 4 * 16 * kPartStride * 4;
-constexpr int kValidOffset = 2 * kStageBytes + kPartBytes;
+constexpr int kPartBytes = 16 * kPartStride * 4;  // one buffer; two alternate by tile parity
+// Q in MMA A-fragment order (FP16 for the E4M3 dims, BF16 for the RoPE dims): for each 32-dim
+// chunk c and half m, lane (g, t) reads one 16-byte quad {Q[g][8t+4m ..+1], Q[g+8][same],
+// Q[g][8t+4m+2 ..+3], Q[g+8][same+2 ..]} at ((2c + m) * 32 + lane) * 16, the four A registers of
+// one m16n8k16 MMA in consecutive registers.
+constexpr int kQBytes = 16 * 512 * 2;
+constexpr int kQOffset = 2 * kStageBytes + 2 * kPartBytes;
+constexpr int kValidOffset = kQOffset + kQBytes;
 constexpr int kFinOffset = kValidOffset + 16;
-constexpr int kBarOffset = kFinOffset + 16 * 4;
-constexpr int kSmemBytes = kBarOffset + 16;
+constexpr int kBarOffset = kFinOffset + 16 * 4;  // full[2] then empty[2] mbarriers
+constexpr int kSmemBytes = kBarOffset + 32;
+constexpr int kConsumers = 128;              // warps 0..3 compute
+constexpr int kThreads = kConsumers + 32;    // warp 4 gathers the tiles
 constexpr int kStageStride = kDim + 4;  // fp32 staging row, 16-byte aligned rows
 static_assert(16 * kStageStride * 4 <= 2 * kStageBytes, "staging must fit");
 
@@ -186,7 +200,7 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 }  // namespace sparse_mla
 
 template <int kHeads>
-__global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const sparse_mla::Params p) {
+__global__ void __launch_bounds__(sparse_mla::kThreads, 2) sm90_sparse_mla_decode_impl(const sparse_mla::Params p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900))
     using namespace sparse_mla;
     static_assert(kHeads == 16, "the kernel holds exactly 16 heads");
@@ -194,9 +208,9 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
     constexpr float kLog2e = 1.4426950408889634f;
 
     extern __shared__ __align__(128) uint8_t smem[];
-    uint8_t* const stages[2] = {smem, smem + kStageBytes};
-    float* const s_part = reinterpret_cast<float*>(smem + 2 * kStageBytes);
-    uint16_t* const s_valid16 = reinterpret_cast<uint16_t*>(smem + kValidOffset);
+    float* const s_part0 = reinterpret_cast<float*>(smem + 2 * kStageBytes);
+    uint8_t* const s_q = smem + kQOffset;
+    uint64_t* const s_valid = reinterpret_cast<uint64_t*>(smem + kValidOffset);
     float* const s_fin = reinterpret_cast<float*>(smem + kFinOffset);
 
     const int tid = threadIdx.x;
@@ -216,61 +230,30 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
     const int t0 = split * total / p.nsplit;
     const int t1 = (split + 1) * total / p.nsplit;
 
-    const uint32_t bar_s = smem_u32(smem) + kBarOffset;
-    auto load_tile = [&](int stg, int tile) {
-        const bool is_swa = tile < n_swa;
-        const uint8_t* cache = is_swa ? p.swa_cache : p.glb_cache;
-        const int64_t pstride = is_swa ? p.swa_page_stride : p.glb_page_stride;
-        const int32_t* slots = is_swa ? p.swa_slots + row * p.swa_slot_stride : p.glb_slots + row * p.glb_slot_stride;
-        const int len = is_swa ? swa_len : glb_len;
-        const int tok0 = (is_swa ? tile : tile - n_swa) * kTile;
-        int slot = -1;
-        if (lane < 16) {
-            const int pos = tok0 + 16 * w + lane;
-            if (pos < len)
-                slot = __ldg(slots + pos);
-        }
-        const uint32_t vm = __ballot_sync(0xffffffffu, slot >= 0);
-        if (lane == 0)
-            s_valid16[stg * 4 + w] = static_cast<uint16_t>(vm & 0xffffu);
-        const uint32_t kv_s = smem_u32(smem) + stg * kStageBytes;
-        // Each live row is one 576-byte bulk copy; dead rows keep the finite bytes of an
-        // earlier tile (the stages are zeroed at start) and are masked by `valid`.
-        if (lane == 0)
-            mbar_arrive_expect_tx(bar_s + stg * 8, __popc(vm & 0xffffu) * kDataRowBytes);
-        __syncwarp();
-        if (slot >= 0)
-            bulk_g2s(kv_s + (16 * w + lane) * kSmemRow,
-                     cache + static_cast<int64_t>(slot >> 6) * pstride + (slot & 63) * kDataRowBytes, kDataRowBytes,
-                     bar_s + stg * 8);
-        if (lane < 16) {
-            const uint8_t* src = cache;
-            if (slot >= 0)
-                src = cache + static_cast<int64_t>(slot >> 6) * pstride + kPageDataBytes + (slot & 63) * kScaleRowBytes;
-            cp_async8(kv_s + kTile * kSmemRow + (16 * w + lane) * kScaleRowBytes, src, slot >= 0 ? 8u : 0u);
-        }
-        cp_async_commit();
-    };
+    const uint32_t bar_full = smem_u32(smem) + kBarOffset;
+    const uint32_t bar_empty = bar_full + 16;
 
-    // Q fragments: dims 128 w + 32 c + 8 t .. +7 of heads g and g + 8, FP16 for the
-    // E4M3 dims and raw BF16 for the RoPE dims (chunks 2, 3 of warp 3).
-    uint4 qf[4][2];
+    // Q to shared in fragment order (FP16 for the E4M3 dims, raw BF16 for the RoPE dims 448..511).
     {
-        const uint4* qrow = reinterpret_cast<const uint4*>(p.q + row * p.q_row_stride);
+        const uint4* qsrc = reinterpret_cast<const uint4*>(p.q + row * p.q_row_stride);
+        uint32_t* const sq32 = reinterpret_cast<uint32_t*>(s_q);
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const int d0 = 128 * w + 32 * c + 8 * t;
-            qf[c][0] = __ldg(qrow + (g * kDim + d0) / 8);
-            qf[c][1] = __ldg(qrow + ((g + 8) * kDim + d0) / 8);
-            if (!(w == 3 && c >= 2)) {
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    qf[c][h].x = bf16x2_to_f16x2(qf[c][h].x);
-                    qf[c][h].y = bf16x2_to_f16x2(qf[c][h].y);
-                    qf[c][h].z = bf16x2_to_f16x2(qf[c][h].z);
-                    qf[c][h].w = bf16x2_to_f16x2(qf[c][h].w);
-                }
+        for (int i = 0; i < 8 && w < 4; ++i) {
+            const int idx = tid + 128 * i;  // head * 64 + dim / 8
+            const int head = idx >> 6;
+            const int c8 = idx & 63;
+            uint4 v = __ldg(qsrc + head * (kDim / 8) + c8);
+            if (c8 < 56) {
+                v.x = bf16x2_to_f16x2(v.x);
+                v.y = bf16x2_to_f16x2(v.y);
+                v.z = bf16x2_to_f16x2(v.z);
+                v.w = bf16x2_to_f16x2(v.w);
             }
+            const uint32_t vv[4] = {v.x, v.y, v.z, v.w};
+            const int lane_q = (head & 7) * 4 + (c8 & 3);
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                sq32[(((c8 >> 2) * 2 + (k >> 1)) * 32 + lane_q) * 4 + 2 * (k & 1) + (head >> 3)] = vv[k];
         }
     }
 
@@ -282,29 +265,79 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
 
     {
         uint4* z = reinterpret_cast<uint4*>(smem);
-        for (int i = tid; i < 2 * kStageBytes / 16; i += 128)
+        for (int i = tid; i < 2 * kStageBytes / 16; i += kThreads)
             z[i] = make_uint4(0u, 0u, 0u, 0u);
         if (tid == 0) {
-            mbar_init(bar_s, 4);
-            mbar_init(bar_s + 8, 4);
+            // full: the producer's expect_tx arrival + 32 cp.async (scale bytes) arrivals; empty: 4 consumer warps
+            mbar_init(bar_full, 33);
+            mbar_init(bar_full + 8, 33);
+            mbar_init(bar_empty, 4);
+            mbar_init(bar_empty + 8, 4);
             asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
         }
         __syncthreads();
     }
-    if (t0 < t1)
-        load_tile(0, t0);
-    for (int tile = t0; tile < t1; ++tile) {
+    if (w == 4) {
+        // ---- producer: gather the tiles into the two-stage ring. Lane l owns rows l and l + 32.
+        auto fetch = [&](int tile, int r) {
+            int slot = -1;
+            if (tile < t1) {
+                const bool is_swa = tile < n_swa;
+                const int32_t* slots =
+                    is_swa ? p.swa_slots + row * p.swa_slot_stride : p.glb_slots + row * p.glb_slot_stride;
+                const int len = is_swa ? swa_len : glb_len;
+                const int pos = (is_swa ? tile : tile - n_swa) * kTile + r;
+                if (pos < len)
+                    slot = __ldg(slots + pos);
+            }
+            return slot;
+        };
+        // Slots are read one tile ahead, so their global latency is off the gather's path.
+        int nx0 = fetch(t0, lane), nx1 = fetch(t0, lane + 32);
+        for (int tile = t0; tile < t1; ++tile) {
+            const int k = tile - t0;
+            const int stg = k & 1;
+            const int s0 = nx0, s1 = nx1;
+            nx0 = fetch(tile + 1, lane);
+            nx1 = fetch(tile + 1, lane + 32);
+            if (k >= 2)
+                mbar_wait(bar_empty + stg * 8, ((k >> 1) + 1) & 1);
+            const bool is_swa = tile < n_swa;
+            const uint8_t* cache = is_swa ? p.swa_cache : p.glb_cache;
+            const int64_t pstride = is_swa ? p.swa_page_stride : p.glb_page_stride;
+            const uint32_t v0 = __ballot_sync(0xffffffffu, s0 >= 0);
+            const uint32_t v1 = __ballot_sync(0xffffffffu, s1 >= 0);
+            const uint32_t kv_s = smem_u32(smem) + stg * kStageBytes;
+            const uint32_t full = bar_full + stg * 8;
+            if (lane == 0) {
+                s_valid[stg] = static_cast<uint64_t>(v0) | (static_cast<uint64_t>(v1) << 32);
+                mbar_arrive_expect_tx(full, (__popc(v0) + __popc(v1)) * kDataRowBytes);
+            }
+            __syncwarp();
+            // Each live row is one 576-byte bulk copy; dead rows keep the finite bytes of an
+            // earlier tile (the stages are zeroed at start) and are masked by `valid`.
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int slot = h ? s1 : s0;
+                const int r = lane + 32 * h;
+                const uint8_t* rowp = cache + static_cast<int64_t>(slot >> 6) * pstride;
+                if (slot >= 0)
+                    bulk_g2s(kv_s + r * kSmemRow, rowp + (slot & 63) * kDataRowBytes, kDataRowBytes, full);
+                cp_async8(kv_s + kTile * kSmemRow + r * kScaleRowBytes,
+                          slot >= 0 ? rowp + kPageDataBytes + (slot & 63) * kScaleRowBytes : cache, slot >= 0 ? 8u : 0u);
+            }
+            asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(full) : "memory");
+        }
+    }
+    for (int tile = t0; tile < t1 && w < 4; ++tile) {
         const int stg = (tile - t0) & 1;
-        cp_async_wait_all();
-        mbar_wait(bar_s + stg * 8, ((tile - t0) >> 1) & 1);
-        __syncthreads();
-        if (tile + 1 < t1)
-            load_tile(stg ^ 1, tile + 1);
+        mbar_wait(bar_full + stg * 8, ((tile - t0) >> 1) & 1);
+        float* const s_part = s_part0 + ((tile - t0) & 1) * (kPartBytes / 4);
         const uint8_t* const kv = smem + stg * kStageBytes;
         const uint8_t* const scl = kv + kTile * kSmemRow;
 
-        // Scale bytes of the 16 tokens this lane's score columns cover (2w, 2w + 1 are
-        // the two 64-dim groups of this warp's dims): token 8 n + 2 t + e at index 2 n + e.
+        // Scale bytes of the 16 tokens this lane's PV fragments cover (2w, 2w + 1 are the two
+        // 64-dim groups of this warp's dims): token 8 n + 2 t + e at index 2 n + e.
         uint32_t scv[16];
 #pragma unroll
         for (int k = 0; k < 16; ++k) {
@@ -312,98 +345,97 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
             scv[k] = *reinterpret_cast<const uint16_t*>(scl + tau * kScaleRowBytes + 2 * w);
         }
 
-        // ---- S partial = Q[:, my dims] K[:, my dims]^T
-        float sacc[8][4];
+        // ---- S[:, my 16 tokens] = Q K^T over all 512 dims. Warp w owns tokens 16 w .. 16 w + 15
+        // (two n-tiles); score column (n, 2 t + e) is token 16 w + 8 n + 2 t + e.
+        float sacc[2][4];
+        {
+            uint2 scol[2][2];
 #pragma unroll
-        for (int n = 0; n < 8; ++n)
-            sacc[n][0] = sacc[n][1] = sacc[n][2] = sacc[n][3] = 0.f;
+            for (int n = 0; n < 2; ++n)
 #pragma unroll
-        for (int seg = 0; seg < 2; ++seg) {
-            const bool rope_seg = (w == 3) && (seg == 1);
-            if (!rope_seg) {
-                float tmp[8][4];
+                for (int e = 0; e < 2; ++e)
+                    scol[n][e] = *reinterpret_cast<const uint2*>(scl + (16 * w + 8 * n + 2 * t + e) * kScaleRowBytes);
+            float tmp[7][2][4];
 #pragma unroll
-                for (int n = 0; n < 8; ++n)
-                    tmp[n][0] = tmp[n][1] = tmp[n][2] = tmp[n][3] = 0.f;
+            for (int gi = 0; gi < 7; ++gi)
 #pragma unroll
-                for (int cc = 0; cc < 2; ++cc) {
-                    const int c = 2 * seg + cc;
-                    const int off = 128 * w + 32 * c + 8 * t;
-                    uint32_t ry[8];
+                for (int n = 0; n < 2; ++n)
+                    tmp[gi][n][0] = tmp[gi][n][1] = tmp[gi][n][2] = tmp[gi][n][3] = 0.f;
 #pragma unroll
-                    for (int n = 0; n < 8; ++n) {
-                        const uint2 raw = *reinterpret_cast<const uint2*>(kv + (8 * n + g) * kSmemRow + off);
-                        uint32_t b0, b1;
+            for (int cc = 0; cc < 2; ++cc) {
+#pragma unroll
+                for (int gi = 0; gi < 7; ++gi) {
+                    const int c = 2 * gi + cc;
+                    const uint4 qm0 = *reinterpret_cast<const uint4*>(s_q + ((2 * c) * 32 + lane) * 16);
+                    const uint4 qm1 = *reinterpret_cast<const uint4*>(s_q + ((2 * c + 1) * 32 + lane) * 16);
+#pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        const uint2 raw = *reinterpret_cast<const uint2*>(kv + (16 * w + 8 * n + g) * kSmemRow + 32 * c + 8 * t);
+                        uint32_t b0, b1, b2, b3;
                         cvt_e4m3x4(raw.x, b0, b1);
-                        ry[n] = raw.y;
-                        mma16816_f16(tmp[n], qf[c][0].x, qf[c][1].x, qf[c][0].y, qf[c][1].y, b0, b1);
-                    }
-#pragma unroll
-                    for (int n = 0; n < 8; ++n) {
-                        uint32_t b2, b3;
-                        cvt_e4m3x4(ry[n], b2, b3);
-                        mma16816_f16(tmp[n], qf[c][0].z, qf[c][1].z, qf[c][0].w, qf[c][1].w, b2, b3);
+                        cvt_e4m3x4(raw.y, b2, b3);
+                        mma16816_f16(tmp[gi][n], qm0.x, qm0.y, qm0.z, qm0.w, b0, b1);
+                        mma16816_f16(tmp[gi][n], qm1.x, qm1.y, qm1.z, qm1.w, b2, b3);
                     }
                 }
+            }
 #pragma unroll
-                for (int n = 0; n < 8; ++n) {
-                    const float s0 = scale_f32((scv[2 * n] >> (8 * seg)) & 0xffu);
-                    const float s1 = scale_f32((scv[2 * n + 1] >> (8 * seg)) & 0xffu);
-                    sacc[n][0] = fmaf(tmp[n][0], s0, sacc[n][0]);
-                    sacc[n][1] = fmaf(tmp[n][1], s1, sacc[n][1]);
-                    sacc[n][2] = fmaf(tmp[n][2], s0, sacc[n][2]);
-                    sacc[n][3] = fmaf(tmp[n][3], s1, sacc[n][3]);
+            for (int n = 0; n < 2; ++n)
+                sacc[n][0] = sacc[n][1] = sacc[n][2] = sacc[n][3] = 0.f;
+#pragma unroll
+            for (int gi = 0; gi < 7; ++gi) {
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const uint32_t b0 = gi < 4 ? scol[n][0].x : scol[n][0].y;
+                    const uint32_t b1 = gi < 4 ? scol[n][1].x : scol[n][1].y;
+                    const float s0 = scale_f32((b0 >> (8 * (gi & 3))) & 0xffu);
+                    const float s1 = scale_f32((b1 >> (8 * (gi & 3))) & 0xffu);
+                    sacc[n][0] = fmaf(tmp[gi][n][0], s0, sacc[n][0]);
+                    sacc[n][1] = fmaf(tmp[gi][n][1], s1, sacc[n][1]);
+                    sacc[n][2] = fmaf(tmp[gi][n][2], s0, sacc[n][2]);
+                    sacc[n][3] = fmaf(tmp[gi][n][3], s1, sacc[n][3]);
                 }
-            } else {
+            }
 #pragma unroll
-                for (int cc = 0; cc < 2; ++cc) {
-                    const int c = 2 + cc;
-                    const int off = 448 + 64 * cc + 16 * t;
+            for (int cc = 0; cc < 2; ++cc) {
+                const int c = 14 + cc;
+                const uint4 qm0 = *reinterpret_cast<const uint4*>(s_q + ((2 * c) * 32 + lane) * 16);
+                const uint4 qm1 = *reinterpret_cast<const uint4*>(s_q + ((2 * c + 1) * 32 + lane) * 16);
 #pragma unroll
-                    for (int n = 0; n < 8; ++n) {
-                        const uint4 raw = *reinterpret_cast<const uint4*>(kv + (8 * n + g) * kSmemRow + off);
-                        mma16816(sacc[n], qf[c][0].x, qf[c][1].x, qf[c][0].y, qf[c][1].y, raw.x, raw.y);
-                        mma16816(sacc[n], qf[c][0].z, qf[c][1].z, qf[c][0].w, qf[c][1].w, raw.z, raw.w);
-                    }
+                for (int n = 0; n < 2; ++n) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(kv + (16 * w + 8 * n + g) * kSmemRow + 448 + 64 * cc + 16 * t);
+                    mma16816(sacc[n], qm0.x, qm0.y, qm0.z, qm0.w, raw.x, raw.y);
+                    mma16816(sacc[n], qm1.x, qm1.y, qm1.z, qm1.w, raw.z, raw.w);
                 }
             }
         }
         {
-            float* sp = s_part + (w * 16) * kPartStride;
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                *reinterpret_cast<float2*>(sp + g * kPartStride + 8 * n + 2 * t) = make_float2(sacc[n][0], sacc[n][1]);
-                *reinterpret_cast<float2*>(sp + (g + 8) * kPartStride + 8 * n + 2 * t) =
+            for (int n = 0; n < 2; ++n) {
+                *reinterpret_cast<float2*>(s_part + g * kPartStride + 16 * w + 8 * n + 2 * t) =
+                    make_float2(sacc[n][0], sacc[n][1]);
+                *reinterpret_cast<float2*>(s_part + (g + 8) * kPartStride + 16 * w + 8 * n + 2 * t) =
                     make_float2(sacc[n][2], sacc[n][3]);
             }
         }
-        __syncthreads();
+        // The four consumer warps exchange scores (named barrier 1; the producer is not part of it).
+        // Scores alternate between two buffers, so a warp writing tile k + 1 cannot overwrite tile k
+        // before every warp has passed this barrier for tile k + 1, i.e. finished reading tile k.
+        asm volatile("bar.sync 1, %0;\n" ::"n"(kConsumers) : "memory");
 
-        // ---- sum the four partial scores (fixed order), scale, mask
+        // ---- read the scores of all 64 tokens, scale, mask
         float sv[8][4];
         float mx0 = kNegInf, mx1 = kNegInf;
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
-            float2 a[2];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const float* base = s_part + (g + 8 * r) * kPartStride + 8 * n + 2 * t;
-                float2 s = *reinterpret_cast<const float2*>(base);
-#pragma unroll
-                for (int ww = 1; ww < 4; ++ww) {
-                    const float2 u = *reinterpret_cast<const float2*>(base + ww * 16 * kPartStride);
-                    s.x += u.x;
-                    s.y += u.y;
-                }
-                a[r] = s;
-            }
-            sv[n][0] = a[0].x;
-            sv[n][1] = a[0].y;
-            sv[n][2] = a[1].x;
-            sv[n][3] = a[1].y;
+            const float2 a0 = *reinterpret_cast<const float2*>(s_part + g * kPartStride + 8 * n + 2 * t);
+            const float2 a1 = *reinterpret_cast<const float2*>(s_part + (g + 8) * kPartStride + 8 * n + 2 * t);
+            sv[n][0] = a0.x;
+            sv[n][1] = a0.y;
+            sv[n][2] = a1.x;
+            sv[n][3] = a1.y;
         }
-        // The valid mask of this stage sits at s_valid16[stg * 4 .. +3].
-        const uint64_t vmask = *reinterpret_cast<const uint64_t*>(s_valid16 + stg * 4);
+        const uint64_t vmask = s_valid[stg];
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
 #pragma unroll
@@ -519,9 +551,13 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
                 }
             }
         }
+        // This warp is done with the stage; the producer may refill it.
+        __syncwarp();
+        if (lane == 0)
+            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(bar_empty + stg * 8) : "memory");
     }
 
-    // ---- epilogue
+    // ---- epilogue (the producer warp only joins the block barriers)
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
@@ -529,7 +565,7 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
     __syncthreads();
     float* const stage_f = reinterpret_cast<float*>(smem);
 #pragma unroll
-    for (int seg = 0; seg < 2; ++seg) {
+    for (int seg = 0; seg < 2 && w < 4; ++seg) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int d = 128 * w + 64 * seg + 16 * t + i;
@@ -564,7 +600,7 @@ __global__ void __launch_bounds__(128, 2) sm90_sparse_mla_decode_impl(const spar
     }
     __syncthreads();
 #pragma unroll
-    for (int c = 0; c < 8; ++c) {
+    for (int c = 0; c < 8 && w < 4; ++c) {
         const int idx = tid + 128 * c;
         const int head = idx >> 6;
         const int d8 = (idx & 63) * 8;
