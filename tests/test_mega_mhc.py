@@ -358,6 +358,78 @@ def test_mega_mhc() -> None:
     print()
 
 
+SM90_TOKEN_COUNTS = (1, 2, 5, 16, 63, 64, 65, 200, 1025, 4096, 8192)
+SM90_HIDDEN_SIZES = (4096, 5120)
+
+
+@test_filter(lambda: get_arch_major() == 9)
+@torch.no_grad()
+def test_mega_mhc_sm90() -> None:
+    # Hopper supports the shifted BF16 form only
+    print('Testing Mega shifted mHC (sm90):')
+    for case_idx, (hidden, num_tokens) in enumerate(
+            (hidden, num_tokens) for hidden in SM90_HIDDEN_SIZES for num_tokens in SM90_TOKEN_COUNTS):
+        inputs, duplicates = make_inputs(num_tokens, hidden, 3026 + case_idx, True)
+        outputs = make_outputs(inputs, 'bf16')
+        reference = mhc_reference(**inputs, sf_layout='bf16')
+        run_mega_mhc(inputs, outputs)
+        actual = logical_outputs(outputs)
+        diffs = check_correctness(actual, logical_outputs(reference), ('sm90', num_tokens, hidden))
+        expected = {name: tensor.clone() for name, tensor in actual.items()}
+        for _ in range(30):
+            run_mega_mhc(inputs, outputs)
+            for name, tensor in logical_outputs(outputs).items():
+                assert_bitwise_equal(tensor, expected[name], name)
+        for token_idx in duplicates:
+            for name, tensor in actual.items():
+                assert_bitwise_equal(tensor[token_idx], tensor[0], f'{name}, token={token_idx}')
+        kernel_t = bench_kineto(lambda: run_mega_mhc(inputs, outputs),
+                                ('sm90_mega_mhc_post_gemm', 'sm90_mega_mhc_mix_norm'),
+                                suppress_kineto_output=True)
+        kernel_t = sum(kernel_t)
+        logical_inputs = [tensor for tensor in inputs.values() if isinstance(tensor, torch.Tensor)]
+        logical_bytes = count_bytes(*logical_inputs, *actual.values())
+        print(f' > T={num_tokens:5}, H={hidden:4}: {kernel_t * 1e6:6.1f} us, '
+              f'{logical_bytes / kernel_t / 1e9:4.0f} GB/s | diff {max(diffs):.1e}')
+    print()
+
+
+@test_filter(lambda: get_arch_major() == 9)
+@torch.no_grad()
+def test_mega_mhc_sm90_graph_replay() -> None:
+    # No persistent cross-CTA state: a captured graph replays correctly any number of times, also
+    # with refreshed inputs and next to another stream's work.
+    hidden = 5120
+    for num_tokens in (3, 64, 777):
+        inputs, _ = make_inputs(num_tokens, hidden, 4026 + num_tokens, True)
+        outputs = make_outputs(inputs, 'bf16')
+        run_mega_mhc(inputs, outputs)
+        torch.cuda.synchronize()
+        capture_stream = torch.cuda.Stream()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            run_mega_mhc(inputs, outputs)
+        for replay_idx in range(300):
+            fresh, _ = make_inputs(num_tokens, hidden, 5026 + replay_idx, True)
+            for name in ('x', 'residual', 'post_mix', 'comb_res_mix', 'shifted_prev_mix'):
+                inputs[name].copy_(fresh[name])
+            graph.replay()
+            if replay_idx % 25 == 0:
+                torch.cuda.synchronize()
+                reference = mhc_reference(**inputs, sf_layout='bf16')
+                check_correctness(logical_outputs(outputs), logical_outputs(reference),
+                                  ('sm90 graph', num_tokens, replay_idx))
+        torch.cuda.synchronize()
+        eager_outputs = make_outputs(inputs, 'bf16')
+        run_mega_mhc(inputs, eager_outputs)
+        for name, tensor in logical_outputs(outputs).items():
+            assert_bitwise_equal(tensor, logical_outputs(eager_outputs)[name], f'sm90 graph vs eager: {name}')
+    print('Mega shifted mHC (sm90) CUDA graph replay: passed')
+    print()
+
+
 if __name__ == '__main__':
     test_mega_mhc_api_contract()
     test_mega_mhc()
+    test_mega_mhc_sm90()
+    test_mega_mhc_sm90_graph_replay()

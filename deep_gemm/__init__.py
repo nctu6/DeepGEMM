@@ -80,6 +80,7 @@ from ._C import (
     sm90_sparse_mla_decode_h16,
     # Hyperconnection kernels
     mega_mhc,
+    mega_mhc_supports_arch,
     tf32_hc_prenorm_gemm,
     # Layout kernels
     transform_sf_into_required_layout,
