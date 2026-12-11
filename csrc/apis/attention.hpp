@@ -11,6 +11,7 @@
 #include "../jit_kernels/impls/sm120_sparse_mqa_logits.hpp"
 #include "../jit_kernels/impls/sm90_fp8_mqa_logits.hpp"
 #include "../jit_kernels/impls/sm90_sparse_mla_decode.hpp"
+#include "../jit_kernels/impls/sm90_sparse_mla_prefill.hpp"
 #include "../jit_kernels/impls/sm120_fp8_mqa_logits.hpp"
 
 #include "layout.hpp"
@@ -541,6 +542,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("softmax_scale") = 0.044194173824159216f,
           py::arg("part_o") = std::nullopt, py::arg("part_ml") = std::nullopt,
           py::arg("num_splits") = 1);
+    // SM90 sparse MLA prefill for 16 query heads over a BF16 KV workspace
+    m.def("sm90_sparse_mla_prefill_h16", &sm90_sparse_mla_prefill_h16,
+          py::arg("q"), py::arg("kv"), py::arg("indices"), py::arg("out"),
+          py::arg("sink") = std::nullopt,
+          py::arg("softmax_scale") = 0.044194173824159216f);
 }
 
 } // namespace deep_gemm::attention

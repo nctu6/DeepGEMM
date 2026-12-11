@@ -78,6 +78,7 @@ from ._C import (
     fp8_fp4_sparse_mqa_logits,
     fp8_fp4_paged_sparse_mqa_logits,
     sm90_sparse_mla_decode_h16,
+    sm90_sparse_mla_prefill_h16,
     # Hyperconnection kernels
     mega_mhc,
     mega_mhc_supports_arch,
